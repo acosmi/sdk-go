@@ -20,11 +20,15 @@ import (
 type OpenAIAdapter struct{}
 
 func (a *OpenAIAdapter) Format() ProviderFormat { return FormatOpenAI }
-func (a *OpenAIAdapter) EndpointSuffix() string  { return "/chat" }
+func (a *OpenAIAdapter) EndpointSuffix() string { return "/chat" }
 
 // resolveOpenAIReasoningEffort 把 Anthropic 心智模型的 Thinking/Effort
 // 翻译成 OpenAI `reasoning_effort` 字段值。返回空串表示不设置。
-func resolveOpenAIReasoningEffort(req *ChatRequest) string {
+func resolveOpenAIReasoningEffort(req *ChatRequest, supportsMax ...bool) string {
+	maxEffort := "high"
+	if len(supportsMax) > 0 && supportsMax[0] {
+		maxEffort = "max"
+	}
 	// Effort 优先级最高, 因为它本身就是通用级别语义
 	if req.Effort != nil && req.Effort.Level != "" {
 		switch req.Effort.Level {
@@ -32,16 +36,18 @@ func resolveOpenAIReasoningEffort(req *ChatRequest) string {
 			return req.Effort.Level
 		case "max":
 			// OpenAI 无 max 级别, 等价最深 = high
-			return "high"
+			return maxEffort
 		}
 	}
 	// Thinking.Level 次之
 	if req.Thinking != nil {
 		switch req.Thinking.Level {
+		case ThinkingLow:
+			return "low"
 		case ThinkingHigh:
 			return "high"
 		case ThinkingMax:
-			return "high"
+			return maxEffort
 		case ThinkingOff:
 			return ""
 		}
@@ -121,7 +127,7 @@ func (a *OpenAIAdapter) BuildRequestBody(caps ModelCapabilities, req *ChatReques
 	//   req.Thinking.Level 非空 → ThinkingOff=不设; ThinkingHigh=high; ThinkingMax=high
 	//                              (OpenAI 无 "max" 级别, 落到 high 等价最深)
 	//   旧代码已手工设的 thinking 字段 → 保留 passthrough (ExtraBody 或调用方自设)
-	if eff := resolveOpenAIReasoningEffort(req); eff != "" {
+	if eff := resolveOpenAIReasoningEffort(req, caps.SupportsMaxEffort); eff != "" {
 		body["reasoning_effort"] = eff
 	}
 
@@ -199,10 +205,10 @@ func (a *OpenAIAdapter) ParseResponse(body []byte) (*ChatResponse, error) {
 // convertOpenAIToChatResponse 将 OpenAI 同步响应转换为 ChatResponse
 func convertOpenAIToChatResponse(oai *OpenAIChatResponse) (*ChatResponse, error) {
 	resp := &ChatResponse{
-		ID:             oai.ID,
-		Type:           "message",
-		Model:          oai.Model,
-		Role:           "assistant",
+		ID:    oai.ID,
+		Type:  "message",
+		Model: oai.Model,
+		Role:  "assistant",
 		Usage: ChatUsage{
 			InputTokens:  oai.Usage.PromptTokens,
 			OutputTokens: oai.Usage.CompletionTokens,
@@ -300,9 +306,9 @@ func parseOpenAIResponseToAnthropic(raw json.RawMessage) (*AnthropicResponse, er
 	}
 
 	resp := &AnthropicResponse{
-		ID:   oaiResp.ID,
-		Type: "message",
-		Role: "assistant",
+		ID:    oaiResp.ID,
+		Type:  "message",
+		Role:  "assistant",
 		Model: oaiResp.Model,
 		Usage: AnthropicUsage{
 			InputTokens:  oaiResp.Usage.PromptTokens,

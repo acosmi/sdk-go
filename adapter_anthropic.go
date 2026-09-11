@@ -14,7 +14,7 @@ import (
 type AnthropicAdapter struct{}
 
 func (a *AnthropicAdapter) Format() ProviderFormat { return FormatAnthropic }
-func (a *AnthropicAdapter) EndpointSuffix() string  { return "/anthropic" }
+func (a *AnthropicAdapter) EndpointSuffix() string { return "/anthropic" }
 
 // BuildRequestBody 构建 Anthropic 格式请求体
 // 逻辑等同于原 buildChatRequest，包含完整的 betas/tools/ServerTools/ExtraBody 处理
@@ -192,6 +192,9 @@ func resolveThinkingLevel(body map[string]any, req *ChatRequest, caps ModelCapab
 	// 仅支持 effort 的模型发送此参数
 	if caps.SupportsEffort {
 		effortLevel := "high"
+		if level == ThinkingLow {
+			effortLevel = "low"
+		}
 		if level == ThinkingMax && caps.SupportsMaxEffort {
 			effortLevel = "max"
 		}

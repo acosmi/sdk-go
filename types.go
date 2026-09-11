@@ -398,6 +398,7 @@ type ChatRequest struct {
 // 下游只需传 Level，SDK 自动组装 thinking + effort + maxTokens
 const (
 	ThinkingOff  = "off"  // 关闭: thinking=disabled, 不发 effort
+	ThinkingLow  = "low"  // 轻度: effort=low（以模型目录支持档位为准）
 	ThinkingHigh = "high" // 标准: thinking=adaptive, effort=high, maxTokens≥32K
 	ThinkingMax  = "max"  // 深度: thinking=adaptive, effort=max, maxTokens=模型上限
 )
