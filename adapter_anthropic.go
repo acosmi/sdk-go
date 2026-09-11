@@ -195,6 +195,9 @@ func resolveThinkingLevel(body map[string]any, req *ChatRequest, caps ModelCapab
 		if level == ThinkingLow {
 			effortLevel = "low"
 		}
+		if level == "medium" || level == "xhigh" {
+			effortLevel = level
+		}
 		if level == ThinkingMax && caps.SupportsMaxEffort {
 			effortLevel = "max"
 		}

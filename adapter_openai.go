@@ -32,7 +32,7 @@ func resolveOpenAIReasoningEffort(req *ChatRequest, supportsMax ...bool) string 
 	// Effort 优先级最高, 因为它本身就是通用级别语义
 	if req.Effort != nil && req.Effort.Level != "" {
 		switch req.Effort.Level {
-		case "low", "medium", "high":
+		case "low", "medium", "high", "xhigh":
 			return req.Effort.Level
 		case "max":
 			// OpenAI 无 max 级别, 等价最深 = high
@@ -42,8 +42,8 @@ func resolveOpenAIReasoningEffort(req *ChatRequest, supportsMax ...bool) string 
 	// Thinking.Level 次之
 	if req.Thinking != nil {
 		switch req.Thinking.Level {
-		case ThinkingLow:
-			return "low"
+		case ThinkingLow, "medium", "xhigh":
+			return req.Thinking.Level
 		case ThinkingHigh:
 			return "high"
 		case ThinkingMax:
@@ -129,6 +129,9 @@ func (a *OpenAIAdapter) BuildRequestBody(caps ModelCapabilities, req *ChatReques
 	//   旧代码已手工设的 thinking 字段 → 保留 passthrough (ExtraBody 或调用方自设)
 	if eff := resolveOpenAIReasoningEffort(req, caps.SupportsMaxEffort); eff != "" {
 		body["reasoning_effort"] = eff
+	}
+	if caps.SupportsThinking && req.Thinking != nil && req.Thinking.Level == ThinkingOff {
+		body["thinking"] = map[string]any{"type": "disabled"}
 	}
 
 	if req.Speed != "" {
