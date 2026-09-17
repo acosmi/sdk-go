@@ -961,6 +961,16 @@ func (c *Client) chatMessagesStreamInternal(ctx context.Context, modelID string,
 				}
 			}
 		}
+		// [W-QUAD-CHAIN-20260914] 走到这里 = 读循环结束且没见到 [DONE]。finish_reason 之后，转换器可能还压着
+		// 一次为等待 usage 而推迟的 message_delta + message_stop，不在这里补发，下游就永远收不到 message_stop。
+		// 只在正常 EOF（scanner.Err() 为 nil）时补发：读错误（连接中断、ctx 取消、行超长）结束的流不是上游
+		// 声明的正常结束，不替它伪造收尾，错误照常由下方 scanner.Err() 送进 errCh。从未收到 finish_reason 的
+		// 截断流 Flush 不产出任何事件。对应 TS 侧 chatMessagesStreamGen 读循环结束处的 converter.flush()。
+		if scanner.Err() == nil {
+			for _, evt := range converter.Flush() {
+				eventCh <- evt
+			}
+		}
 	} else {
 		// Anthropic SSE: 原生事件直透 + v0.11.0 content block 元数据回填
 		var currentEvent string

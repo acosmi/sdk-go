@@ -367,6 +367,60 @@ func parseOpenAIResponseToAnthropic(raw json.RawMessage) (*AnthropicResponse, er
 // OpenAI SSE → Anthropic 事件转换器（供 chatMessagesStreamInternal 使用）
 // ---------------------------------------------------------------------------
 
+// openAIStreamFrame 是转换器实际解码的帧形态：字段与 OpenAIStreamChunk 相同，唯独 usage 按原始 JSON 读。
+//
+// [W-QUAD-CHAIN-20260914] 外层 Usage 与嵌入的 OpenAIStreamChunk.Usage 同名，encoding/json 按
+// 「浅层字段优先」只填外层，嵌入的那个恒为 nil。不直接用类型化的 *OpenAIUsage，是因为它的计数是 int：
+// 缺席的键与 0 无法区分，计数为 null 时同样读成 0，计数不是整数时整帧解码失败。读取规则见
+// readOpenAIStreamUsage。
+type openAIStreamFrame struct {
+	OpenAIStreamChunk
+	Usage json.RawMessage `json:"usage"`
+}
+
+// readOpenAIStreamUsage 读出一帧上的 usage 对象，搬成收尾 message_delta 的 usage 形态。
+//
+// [W-QUAD-CHAIN-20260914] 与 TS 侧 adapters/openai.ts 的 readStreamUsage 规则相同。字段映射与同文件
+// 非流式路径（convertOpenAIToChatResponse / parseOpenAIResponseToAnthropic）一致，只搬
+// prompt_tokens → input_tokens、completion_tokens → output_tokens。cached_tokens、reasoning_tokens
+// 等明细不映射，也不做 prompt_tokens 减 cached 之类的净额换算 —— usage 的语义归一只在网关，SDK 只做
+// 格式搬运。某个计数缺席、为 null、不是 JSON 数字或超出 float64 范围（TS 侧的「不是有限数」）时不写
+// 对应键：缺席不是 0。
+//
+// 帧上没有 usage 对象（键缺失 / null / 非对象）返回 nil。带了 usage 对象但两个计数都不可用时返回空 map，
+// 调用方据此区分「这帧没带 usage」与「带了 usage 但计数缺席」，后者仍算见过 usage。
+func readOpenAIStreamUsage(raw json.RawMessage) map[string]any {
+	if len(raw) == 0 {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		// 数组 / 数字 / 字符串解不进 map 而报错；null 解码成功但 map 仍为 nil。两者都不是 usage 对象。
+		return nil
+	}
+	usage := make(map[string]any, 2)
+	if n, ok := readOpenAIStreamUsageCount(fields["prompt_tokens"]); ok {
+		usage["input_tokens"] = n
+	}
+	if n, ok := readOpenAIStreamUsageCount(fields["completion_tokens"]); ok {
+		usage["output_tokens"] = n
+	}
+	return usage
+}
+
+// readOpenAIStreamUsageCount 把 usage 里的一个计数解成数值；缺席、null、非数字或超出 float64 范围时返回 false。
+func readOpenAIStreamUsageCount(raw json.RawMessage) (float64, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return 0, false
+	}
+	n, ok := value.(float64)
+	return n, ok
+}
+
 // openAIStreamConverter 将 OpenAI SSE chunks 转换为 Anthropic 兼容的 StreamEvent
 // 有状态：跨 chunk 追踪 block 索引
 type openAIStreamConverter struct {
@@ -376,6 +430,19 @@ type openAIStreamConverter struct {
 	textStarted     bool
 	toolBlockIndex  map[int]int // OpenAI tool_call index → Anthropic block index
 	blockIndex      int
+
+	// blocksClosed 表示已为仍打开的块发出 content_block_stop。与 messageClosed 分开记：块在 finish_reason
+	// 帧上就关，message_delta / message_stop 却可能推迟到之后的帧。
+	blocksClosed bool
+	// messageClosed 表示已发出 message_delta + message_stop。finish_reason 帧、usage 帧、[DONE] 与 Flush
+	// 都可能收尾，靠它保证整条流恰好一个 message_stop。
+	messageClosed bool
+	// pendingStopReason [W-QUAD-CHAIN-20260914] 是 finish_reason 已到、但 message_delta / message_stop 因等待
+	// usage 而推迟时记下的 stop_reason。空串表示没有推迟中的收尾（stop_reason 映射结果恒非空）。
+	pendingStopReason string
+	// usage [W-QUAD-CHAIN-20260914] 是最近一次带 usage 对象的帧搬出的 usage（后到覆盖先到）。整条流从未出现
+	// usage 对象时为 nil，收尾 message_delta 据此不写 usage 键。
+	usage map[string]any
 }
 
 func newOpenAIStreamConverter() *openAIStreamConverter {
@@ -384,21 +451,119 @@ func newOpenAIStreamConverter() *openAIStreamConverter {
 	}
 }
 
+// closeContentBlocks 关闭仍打开的 text / thinking / tool 块，整条流只关一次。
+//
+// [W-QUAD-CHAIN-20260914] 对应 TS 侧 OpenAIStreamConverter.closeContentBlocks。此前关块与
+// message_delta / message_stop 在 finish_reason 分支里同一时刻发出；usage 尾帧要求收尾推迟，于是拆成
+// 本方法与 emitMessageEnd 两段，各自防重。本方法发出的 content_block_stop 与拆分前 finish_reason 分支逐条相同。
+func (c *openAIStreamConverter) closeContentBlocks(events []StreamEvent) []StreamEvent {
+	if c.blocksClosed {
+		return events
+	}
+	c.blocksClosed = true
+
+	if c.textStarted {
+		stopJSON, _ := json.Marshal(map[string]any{
+			"type": "content_block_stop", "index": c.blockIndex,
+		})
+		events = append(events, StreamEvent{Event: "content_block_stop", Data: string(stopJSON)})
+	} else if c.thinkingStarted && !c.thinkingStopped {
+		stopJSON, _ := json.Marshal(map[string]any{
+			"type": "content_block_stop", "index": c.blockIndex,
+		})
+		events = append(events, StreamEvent{Event: "content_block_stop", Data: string(stopJSON)})
+	}
+	// 关闭 tool blocks
+	for _, idx := range c.toolBlockIndex {
+		stopJSON, _ := json.Marshal(map[string]any{
+			"type": "content_block_stop", "index": idx,
+		})
+		events = append(events, StreamEvent{Event: "content_block_stop", Data: string(stopJSON)})
+	}
+	return events
+}
+
+// emitMessageEnd 发出 message_delta + message_stop，整条流只发一次；同时清掉推迟中的收尾。
+//
+// [W-QUAD-CHAIN-20260914] 对应 TS 侧 OpenAIStreamConverter.emitMessageEnd。见过 usage 对象就把它放进
+// message_delta：usage 必须出现在唯一的 message_stop 之前，message_stop 之后下游已无处安放用量。整条流
+// 从未出现 usage 对象时不写 usage 键 —— 缺席表示「上游没给」，不是 0。
+func (c *openAIStreamConverter) emitMessageEnd(events []StreamEvent, stopReason string) []StreamEvent {
+	if c.messageClosed {
+		return events
+	}
+	c.messageClosed = true
+	c.pendingStopReason = ""
+
+	messageDelta := map[string]any{
+		"type":  "message_delta",
+		"delta": map[string]any{"stop_reason": stopReason},
+	}
+	if c.usage != nil {
+		messageDelta["usage"] = c.usage
+	}
+	deltaJSON, _ := json.Marshal(messageDelta)
+	events = append(events, StreamEvent{Event: "message_delta", Data: string(deltaJSON)})
+
+	stopJSON, _ := json.Marshal(map[string]any{"type": "message_stop"})
+	events = append(events, StreamEvent{Event: "message_stop", Data: string(stopJSON)})
+	return events
+}
+
+// Flush 在流没有 [DONE] 就结束（EOF）时，由驱动方在读循环结束后调用一次。
+//
+// [W-QUAD-CHAIN-20260914] 对应 TS 侧 OpenAIStreamConverter.flush。只补发「finish_reason 已到、仅因等待
+// usage 而推迟」的 message_delta + message_stop。从未收到 finish_reason 的流是被截断的流，这里刻意不替它
+// 伪造正常结束 —— 一个 end_turn 的 message_stop 会把被截断的回答当成完整回答交给下游。已经收尾（usage 帧、
+// [DONE] 或上一次 Flush）后再调用返回空，不会发出第二个 message_stop。读错误结束的流不调用本方法，见
+// chatMessagesStreamInternal。
+func (c *openAIStreamConverter) Flush() []StreamEvent {
+	var events []StreamEvent
+	if c.pendingStopReason != "" {
+		events = c.emitMessageEnd(events, c.pendingStopReason)
+	}
+	return events
+}
+
 // Convert 将一行 OpenAI SSE data 转换为零或多个 Anthropic 格式 StreamEvent
 // 返回 (events, done, error)
 func (c *openAIStreamConverter) Convert(data string) ([]StreamEvent, bool, error) {
 	if data == "[DONE]" {
-		return nil, true, nil
+		var events []StreamEvent
+		if c.pendingStopReason != "" {
+			// [W-QUAD-CHAIN-20260914] finish_reason 已到而 usage 始终没来：流已声明结束，推迟的收尾不能再等
+			// （块已在 finish_reason 帧上关过）。
+			events = c.emitMessageEnd(events, c.pendingStopReason)
+		} else if c.messageStarted {
+			// 上游在 [DONE] 之前没发 finish_reason（部分兼容实现、被中断的流）：关块并以 end_turn 收尾，
+			// 否则已打开的块永不闭合、下游收不到 message_stop。已经收尾的流在两个方法里各自防重，不会重复发出。
+			events = c.closeContentBlocks(events)
+			events = c.emitMessageEnd(events, "end_turn")
+		}
+		return events, true, nil
 	}
 
-	var chunk OpenAIStreamChunk
+	var chunk openAIStreamFrame
 	if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 		return nil, false, fmt.Errorf("parse openai stream chunk: %w", err)
 	}
 
 	var events []StreamEvent
 
+	// [W-QUAD-CHAIN-20260914] usage 必须在「没有 choices 就返回」之前读：stream_options.include_usage 的尾帧
+	// 恰恰是 {"choices":[],"usage":{...}}。此前先判 choices 再返回，尾帧整帧丢弃；而 finish_reason 帧上已经
+	// 发出不带 usage 的 message_delta + message_stop —— 经本 SDK 走 OpenAI 线的流式调用 usage 恒缺。
+	// 对应 TS 侧 OpenAIStreamConverter.convert 同一位置的 readStreamUsage 调用。
+	frameUsage := readOpenAIStreamUsage(chunk.Usage)
+	if frameUsage != nil {
+		c.usage = frameUsage // 后到覆盖先到
+	}
+
 	if len(chunk.Choices) == 0 {
+		// 没有 choices 的帧（usage 尾帧等）：带 usage 且有推迟中的收尾时立即补发；不带 usage 零事件。
+		if frameUsage != nil && c.pendingStopReason != "" {
+			events = c.emitMessageEnd(events, c.pendingStopReason)
+		}
 		return events, false, nil
 	}
 
@@ -507,28 +672,8 @@ func (c *openAIStreamConverter) Convert(data string) ([]StreamEvent, bool, error
 		}
 	}
 
-	// finish_reason: 关闭所有 block + message_delta + message_stop
+	// finish_reason: 关闭所有 block；message_delta + message_stop 视 usage 是否已到，立即发或推迟
 	if choice.FinishReason != nil && *choice.FinishReason != "" {
-		// 关闭可能仍打开的 block
-		if c.textStarted {
-			stopJSON, _ := json.Marshal(map[string]any{
-				"type": "content_block_stop", "index": c.blockIndex,
-			})
-			events = append(events, StreamEvent{Event: "content_block_stop", Data: string(stopJSON)})
-		} else if c.thinkingStarted && !c.thinkingStopped {
-			stopJSON, _ := json.Marshal(map[string]any{
-				"type": "content_block_stop", "index": c.blockIndex,
-			})
-			events = append(events, StreamEvent{Event: "content_block_stop", Data: string(stopJSON)})
-		}
-		// 关闭 tool blocks
-		for _, idx := range c.toolBlockIndex {
-			stopJSON, _ := json.Marshal(map[string]any{
-				"type": "content_block_stop", "index": idx,
-			})
-			events = append(events, StreamEvent{Event: "content_block_stop", Data: string(stopJSON)})
-		}
-
 		// stop_reason 映射
 		stopReason := "end_turn"
 		switch *choice.FinishReason {
@@ -538,14 +683,25 @@ func (c *openAIStreamConverter) Convert(data string) ([]StreamEvent, bool, error
 			stopReason = "max_tokens"
 		}
 
-		deltaJSON, _ := json.Marshal(map[string]any{
-			"type":  "message_delta",
-			"delta": map[string]any{"stop_reason": stopReason},
-		})
-		events = append(events, StreamEvent{Event: "message_delta", Data: string(deltaJSON)})
+		// [W-QUAD-CHAIN-20260914] 只认第一个 finish_reason：收尾已发出或已推迟时，后到的 finish_reason
+		// 既不再关块，也不改写 stop_reason。
+		if !c.messageClosed && c.pendingStopReason == "" {
+			events = c.closeContentBlocks(events)
+			if c.usage != nil {
+				// usage 已在本帧或更早的帧到达：一次发出带 usage 的收尾。
+				events = c.emitMessageEnd(events, stopReason)
+			} else {
+				// include_usage 的标准帧序里 finish_reason 帧先于 usage 尾帧。此刻收尾，message_delta 只能
+				// 不带 usage，之后到的 usage 已无处安放 —— 于是推迟到 usage 帧 / [DONE] / EOF（Flush）三者
+				// 先到者。块照常在这一帧关闭。
+				c.pendingStopReason = stopReason
+			}
+		}
+	}
 
-		stopJSON, _ := json.Marshal(map[string]any{"type": "message_stop"})
-		events = append(events, StreamEvent{Event: "message_stop", Data: string(stopJSON)})
+	// [W-QUAD-CHAIN-20260914] 推迟收尾期间到达的带 choices 帧若携带 usage，同样立即补发。
+	if frameUsage != nil && c.pendingStopReason != "" {
+		events = c.emitMessageEnd(events, c.pendingStopReason)
 	}
 
 	return events, false, nil
