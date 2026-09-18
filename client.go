@@ -945,9 +945,17 @@ func (c *Client) chatMessagesStreamInternal(ctx context.Context, modelID string,
 			}
 			if after, ok := strings.CutPrefix(line, "event:"); ok {
 				currentEvent = strings.TrimSpace(after)
-				_ = currentEvent // OpenAI SSE 通常没有 event: 行
 			} else if after, ok := strings.CutPrefix(line, "data:"); ok {
 				data := strings.TrimSpace(after)
+				// 网关的结构化失败帧是**带 event: failed 发出**的（managed_model.go::writeManagedModelEvent）。
+				// 此前这里的事件名只写不读（`_ = currentEvent` 就是作者自己的承认），错误帧于是被当成 OpenAI
+				// chunk 喂进 converter，因没有 choices 而返回零事件 —— 真实的上游错误（配额耗尽、上游 400 等）
+				// 被彻底吞掉，调用方只看到一条什么都没发生的流。判据与同文件 ChatStreamWithUsage 同源，
+				// 不另造第二套错误解析；TS 侧 client.ts 与 Rust 侧 client.rs 的同位分支一直都在。
+				if currentEvent == "failed" || currentEvent == "error" {
+					errCh <- parseStreamError(data)
+					return
+				}
 				events, done, parseErr := converter.Convert(data)
 				if parseErr != nil {
 					errCh <- parseErr

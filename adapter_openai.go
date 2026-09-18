@@ -12,8 +12,11 @@
 package acosmi
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"strconv"
+	"strings"
 )
 
 // OpenAIAdapter 实现 ProviderAdapter，用于所有非 Anthropic 厂商
@@ -274,8 +277,16 @@ func (a *OpenAIAdapter) ParseStreamLine(eventType, data string) (StreamEvent, bo
 		return StreamEvent{}, true, nil
 	}
 
-	var chunk OpenAIStreamChunk
-	if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+	// 只校验这一行是不是合法 JSON，不做类型化解码 —— 与 TS 侧 adapters/openai.ts::parseStreamLine
+	// 的 `JSON.parse(data)`、Rust 侧 `Adapter::parse_stream_line` 的 `serde_json::from_str::<Value>`
+	// 同档。ChatStream / ChatStreamWithUsage 这条路径把 chunk 原样透传给调用方，一个字段都不读；
+	// 此前按 OpenAIStreamChunk 类型化解码，于是 usage 计数是字符串或小数、arguments 是对象等上游形态
+	// 全都整帧报错 —— SDK 在自己根本不使用的字段上否决了调用方能用的数据。
+	//
+	// 用 json.RawMessage 而不是 any：json.Unmarshal 会先整体做语法校验（非法 JSON 照常报错），
+	// 而 RawMessage 不解码数字，1e400 这类超出 float64 的字面量不会在这里失败。
+	var probe json.RawMessage
+	if err := json.Unmarshal([]byte(data), &probe); err != nil {
 		return StreamEvent{}, false, fmt.Errorf("parse openai stream chunk: %w", err)
 	}
 
@@ -367,15 +378,38 @@ func parseOpenAIResponseToAnthropic(raw json.RawMessage) (*AnthropicResponse, er
 // OpenAI SSE → Anthropic 事件转换器（供 chatMessagesStreamInternal 使用）
 // ---------------------------------------------------------------------------
 
-// openAIStreamFrame 是转换器实际解码的帧形态：字段与 OpenAIStreamChunk 相同，唯独 usage 按原始 JSON 读。
+// openAIStreamFrame 是转换器实际解码的帧形态：字段与 OpenAIStreamChunk 相同，唯独 usage 与 choices
+// 按原始 JSON 读。
 //
 // [W-QUAD-CHAIN-20260914] 外层 Usage 与嵌入的 OpenAIStreamChunk.Usage 同名，encoding/json 按
 // 「浅层字段优先」只填外层，嵌入的那个恒为 nil。不直接用类型化的 *OpenAIUsage，是因为它的计数是 int：
 // 缺席的键与 0 无法区分，计数为 null 时同样读成 0，计数不是整数时整帧解码失败。读取规则见
 // readOpenAIStreamUsage。
+//
+// Choices 同理按 json.RawMessage 读：上游 / 网关偶有把 choices 发成对象或 null 的异形帧，类型化解码
+// 会让整帧报错、进而终止整条流。解码规则见 decodeOpenAIStreamChoices，与 TS 侧的 Array.isArray 守卫同语义。
 type openAIStreamFrame struct {
 	OpenAIStreamChunk
-	Usage json.RawMessage `json:"usage"`
+	Choices json.RawMessage `json:"choices"`
+	Usage   json.RawMessage `json:"usage"`
+}
+
+// decodeOpenAIStreamChoices 解出一帧上的 choices。
+//
+// 不是 JSON 数组（缺席 / null / 对象 / 标量）时返回空切片且不报错 —— 对应 TS 侧
+// `if (!Array.isArray(chunk.choices) || chunk.choices.length === 0) return { events: [], done: false }`
+// 的守卫：这类帧零事件，但不终止流。是数组而元素形状不对时照常返回错误：那是真的解不开，
+// 静默吞掉只会把问题推到下游。
+func decodeOpenAIStreamChoices(raw json.RawMessage) ([]OpenAIStreamChoice, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, nil
+	}
+	var choices []OpenAIStreamChoice
+	if err := json.Unmarshal(trimmed, &choices); err != nil {
+		return nil, err
+	}
+	return choices, nil
 }
 
 // readOpenAIStreamUsage 读出一帧上的 usage 对象，搬成收尾 message_delta 的 usage 形态。
@@ -421,15 +455,34 @@ func readOpenAIStreamUsageCount(raw json.RawMessage) (float64, bool) {
 	return n, ok
 }
 
+// openAIToolBlock 记一个 tool_call 归并键占用的 Anthropic block index。
+//
+// 用插入有序的切片而不是 map：Go 的 map 迭代序是随机的，closeContentBlocks 关 tool 块的顺序会
+// 每次运行都不一样。TS 侧的 Map 是插入序，Rust 侧用 Vec<(key, index)> 复刻，这里同构。
+type openAIToolBlock struct {
+	key   string
+	index int
+}
+
 // openAIStreamConverter 将 OpenAI SSE chunks 转换为 Anthropic 兼容的 StreamEvent
 // 有状态：跨 chunk 追踪 block 索引
 type openAIStreamConverter struct {
 	messageStarted  bool
 	thinkingStarted bool
 	thinkingStopped bool
-	textStarted     bool
-	toolBlockIndex  map[int]int // OpenAI tool_call index → Anthropic block index
-	blockIndex      int
+	// thinkingBlockIndex 是 thinking block 打开时占用的 Anthropic block index。关闭它必须用这个值，
+	// 不能用可能已被 text / tool 推进的 blockIndex —— 否则发出的 content_block_stop 指向一个从未
+	// 打开过的索引，而真正打开着的 thinking 块永不闭合。
+	thinkingBlockIndex int
+	textStarted        bool
+	// toolBlocks 是 tool_call 归并键 → Anthropic block index 的插入有序表，键由 resolveToolKey 给出。
+	toolBlocks []openAIToolBlock
+	// toolArgsAccum 记每个 tool block 已发出的 partial_json 累积，用于识别「每片重发全量参数」的上游。
+	// 键与 toolBlocks 必须是同一个 resolveToolKey 的结果：两张表键不同 = 去重挂在错误的 tool 上。
+	toolArgsAccum map[string]string
+	// lastToolKey 是上一次解析出的 tool 键，供既缺 index 又缺 id 的后续增量沿用。空串 = 还没解析出过键。
+	lastToolKey string
+	blockIndex  int
 
 	// blocksClosed 表示已为仍打开的块发出 content_block_stop。与 messageClosed 分开记：块在 finish_reason
 	// 帧上就关，message_delta / message_stop 却可能推迟到之后的帧。
@@ -447,8 +500,45 @@ type openAIStreamConverter struct {
 
 func newOpenAIStreamConverter() *openAIStreamConverter {
 	return &openAIStreamConverter{
-		toolBlockIndex: make(map[int]int),
+		toolArgsAccum: make(map[string]string),
 	}
+}
+
+// resolveToolKey 解析一条 tool_call delta 归属的块键，三级降级：index → id → 沿用上一个。
+//
+// 对应 TS 侧 OpenAIStreamConverter.resolveToolKey。OpenAI 流式规范里 index 必填，但兼容实现常有省略；
+// 此前这里直接用 tc.Index 做 map 键，而 Go 的 int 零值 0 与缺席同形 —— 两个都省略 index 的 tool_call
+// 共用键 0，于是只开一个块、两段参数拼进同一条 partial_json 流，产出 `{"x":1}{"y":2}` 这种必然非法的
+// JSON，第二个调用的 id / name 连同它的参数一起丢失。
+//
+// 两种键前缀不同 ⇒ 不会互撞。三级都落空时回到 "idx:0"，与 TS 侧兜底到数字键 0 的语义逐字相同
+// （后续真带 index 0 的增量会命中同一个块，这正是要的）。
+func (c *openAIStreamConverter) resolveToolKey(tc OpenAIStreamToolCall) string {
+	if tc.indexPresent {
+		key := "idx:" + strconv.Itoa(tc.Index)
+		c.lastToolKey = key
+		return key
+	}
+	if tc.ID != "" {
+		key := "id:" + tc.ID
+		c.lastToolKey = key
+		return key
+	}
+	if c.lastToolKey != "" {
+		return c.lastToolKey
+	}
+	c.lastToolKey = "idx:0"
+	return "idx:0"
+}
+
+// lookupToolBlock 查一个 tool 键已占用的 block index。
+func (c *openAIStreamConverter) lookupToolBlock(key string) (int, bool) {
+	for _, tb := range c.toolBlocks {
+		if tb.key == key {
+			return tb.index, true
+		}
+	}
+	return 0, false
 }
 
 // closeContentBlocks 关闭仍打开的 text / thinking / tool 块，整条流只关一次。
@@ -467,16 +557,20 @@ func (c *openAIStreamConverter) closeContentBlocks(events []StreamEvent) []Strea
 			"type": "content_block_stop", "index": c.blockIndex,
 		})
 		events = append(events, StreamEvent{Event: "content_block_stop", Data: string(stopJSON)})
+		c.textStarted = false
 	} else if c.thinkingStarted && !c.thinkingStopped {
+		// 用 thinkingBlockIndex 关：thinking 之后若有 tool / text 块推进过 blockIndex，
+		// 拿 blockIndex 发的 stop 会指向一个从未打开过的索引。
+		c.thinkingStopped = true
 		stopJSON, _ := json.Marshal(map[string]any{
-			"type": "content_block_stop", "index": c.blockIndex,
+			"type": "content_block_stop", "index": c.thinkingBlockIndex,
 		})
 		events = append(events, StreamEvent{Event: "content_block_stop", Data: string(stopJSON)})
 	}
-	// 关闭 tool blocks
-	for _, idx := range c.toolBlockIndex {
+	// 关闭 tool blocks（按打开顺序，见 openAIToolBlock）
+	for _, tb := range c.toolBlocks {
 		stopJSON, _ := json.Marshal(map[string]any{
-			"type": "content_block_stop", "index": idx,
+			"type": "content_block_stop", "index": tb.index,
 		})
 		events = append(events, StreamEvent{Event: "content_block_stop", Data: string(stopJSON)})
 	}
@@ -559,15 +653,21 @@ func (c *openAIStreamConverter) Convert(data string) ([]StreamEvent, bool, error
 		c.usage = frameUsage // 后到覆盖先到
 	}
 
-	if len(chunk.Choices) == 0 {
-		// 没有 choices 的帧（usage 尾帧等）：带 usage 且有推迟中的收尾时立即补发；不带 usage 零事件。
+	choices, err := decodeOpenAIStreamChoices(chunk.Choices)
+	if err != nil {
+		return nil, false, fmt.Errorf("parse openai stream chunk: %w", err)
+	}
+
+	if len(choices) == 0 {
+		// 没有 choices 的帧（usage 尾帧、choices 不是数组的异形帧等）：带 usage 且有推迟中的收尾时
+		// 立即补发；不带 usage 零事件。
 		if frameUsage != nil && c.pendingStopReason != "" {
 			events = c.emitMessageEnd(events, c.pendingStopReason)
 		}
 		return events, false, nil
 	}
 
-	choice := chunk.Choices[0]
+	choice := choices[0]
 
 	// 首个 chunk: 发送 message_start
 	if !c.messageStarted {
@@ -588,7 +688,21 @@ func (c *openAIStreamConverter) Convert(data string) ([]StreamEvent, bool, error
 	// thinking delta (reasoning_content)
 	if choice.Delta.ReasoningContent != "" {
 		if !c.thinkingStarted {
+			// [W-SDK-OPENAI-PARITY] 关闭仍打开的 text 块（镜像 text / tool_calls 两个分支）。
+			// chunk 顺序 content → reasoning_content 时，text 块仍开着且 blockIndex 未推进；不在此
+			// 关闭并递增，thinking 的 content_block_start 会与 text 撞同一个 index 0，而
+			// closeContentBlocks 的 `textStarted / else if thinking` 分支只关得掉其中一个 —— 另一个块
+			// 永不闭合。三个分支必须两两互关，才有「同一时刻至多一个非 tool 块打开」这条不变量。
+			if c.textStarted {
+				stopJSON, _ := json.Marshal(map[string]any{
+					"type": "content_block_stop", "index": c.blockIndex,
+				})
+				events = append(events, StreamEvent{Event: "content_block_stop", Data: string(stopJSON)})
+				c.blockIndex++
+				c.textStarted = false
+			}
 			c.thinkingStarted = true
+			c.thinkingBlockIndex = c.blockIndex // 记下 thinking 占用的 index
 			blockJSON, _ := json.Marshal(map[string]any{
 				"type":          "content_block_start",
 				"index":         c.blockIndex,
@@ -598,7 +712,7 @@ func (c *openAIStreamConverter) Convert(data string) ([]StreamEvent, bool, error
 		}
 		deltaJSON, _ := json.Marshal(map[string]any{
 			"type":  "content_block_delta",
-			"index": c.blockIndex,
+			"index": c.thinkingBlockIndex,
 			"delta": map[string]any{"type": "thinking_delta", "thinking": choice.Delta.ReasoningContent},
 		})
 		events = append(events, StreamEvent{Event: "content_block_delta", Data: string(deltaJSON)})
@@ -606,11 +720,11 @@ func (c *openAIStreamConverter) Convert(data string) ([]StreamEvent, bool, error
 
 	// text delta (content)
 	if choice.Delta.Content != "" {
-		// 关闭 thinking block（如果有）
+		// 关闭 thinking block（如果有）—— 用 thinkingBlockIndex 关，不用可能已推进的 blockIndex
 		if c.thinkingStarted && !c.thinkingStopped {
 			c.thinkingStopped = true
 			stopJSON, _ := json.Marshal(map[string]any{
-				"type": "content_block_stop", "index": c.blockIndex,
+				"type": "content_block_stop", "index": c.thinkingBlockIndex,
 			})
 			events = append(events, StreamEvent{Event: "content_block_stop", Data: string(stopJSON)})
 			c.blockIndex++
@@ -634,7 +748,20 @@ func (c *openAIStreamConverter) Convert(data string) ([]StreamEvent, bool, error
 
 	// tool_calls delta
 	for _, tc := range choice.Delta.ToolCalls {
-		if _, exists := c.toolBlockIndex[tc.Index]; !exists {
+		toolKey := c.resolveToolKey(tc)
+		idx, exists := c.lookupToolBlock(toolKey)
+		if !exists {
+			// 关闭仍打开的 thinking block（镜像 text 分支）：chunk 顺序 reasoning_content → tool_calls
+			// （中间没有 content 文本增量）时，thinking 仍开着且 blockIndex 未推进，不在此关闭并递增，
+			// tool block 就会与 thinking 撞同一个 index。用 thinkingBlockIndex 关。
+			if c.thinkingStarted && !c.thinkingStopped {
+				c.thinkingStopped = true
+				stopJSON, _ := json.Marshal(map[string]any{
+					"type": "content_block_stop", "index": c.thinkingBlockIndex,
+				})
+				events = append(events, StreamEvent{Event: "content_block_stop", Data: string(stopJSON)})
+				c.blockIndex++
+			}
 			// 关闭 text block（如果有）
 			if c.textStarted {
 				stopJSON, _ := json.Marshal(map[string]any{
@@ -644,43 +771,69 @@ func (c *openAIStreamConverter) Convert(data string) ([]StreamEvent, bool, error
 				c.blockIndex++
 				c.textStarted = false
 			}
-			c.toolBlockIndex[tc.Index] = c.blockIndex
+			idx = c.blockIndex
+			c.toolBlocks = append(c.toolBlocks, openAIToolBlock{key: toolKey, index: idx})
+			// id / name 缺席时省略该键，不写空串：TS 侧 JSON.stringify 对 undefined 的字段直接省略，
+			// 下游若按「有 id 键」判有效，收到 "id":"" 会把一个没有身份的块当成有效工具调用。
+			contentBlock := map[string]any{"type": "tool_use", "input": map[string]any{}}
+			if tc.ID != "" {
+				contentBlock["id"] = tc.ID
+			}
+			if tc.Function.Name != "" {
+				contentBlock["name"] = tc.Function.Name
+			}
 			blockJSON, _ := json.Marshal(map[string]any{
-				"type":  "content_block_start",
-				"index": c.blockIndex,
-				"content_block": map[string]any{
-					"type":  "tool_use",
-					"id":    tc.ID,
-					"name":  tc.Function.Name,
-					"input": map[string]any{},
-				},
+				"type":          "content_block_start",
+				"index":         idx,
+				"content_block": contentBlock,
 			})
 			events = append(events, StreamEvent{Event: "content_block_start", Data: string(blockJSON)})
 			c.blockIndex++ // 递增，为下一个 tool_call block 预留索引
 		}
 		if tc.Function.Arguments != "" {
-			idx := c.toolBlockIndex[tc.Index]
-			deltaJSON, _ := json.Marshal(map[string]any{
-				"type":  "content_block_delta",
-				"index": idx,
-				"delta": map[string]any{
-					"type":         "input_json_delta",
-					"partial_json": tc.Function.Arguments,
-				},
-			})
-			events = append(events, StreamEvent{Event: "content_block_delta", Data: string(deltaJSON)})
+			// 累计 vs 增量判别：部分上游每个 chunk 重发**全量**参数而非增量。此前无条件累加，拼出
+			// `{"a":{"a":1{"a":1}` 这种必然非法的 JSON。判据取最保守的一种：新片严格以已累积内容为
+			// 前缀**且**更长时，才认为上游在重发全量，只发差值；否则整片追加。真增量流里某一片恰好
+			// 等于「此前全部内容的延长」概率可忽略。与 TS 侧 toolArgsAccum 的判据逐字相同。
+			rawArgs := tc.Function.Arguments
+			accum := c.toolArgsAccum[toolKey]
+			emit := rawArgs
+			if accum != "" && len(rawArgs) > len(accum) && strings.HasPrefix(rawArgs, accum) {
+				emit = rawArgs[len(accum):]
+				c.toolArgsAccum[toolKey] = rawArgs
+			} else {
+				c.toolArgsAccum[toolKey] = accum + rawArgs
+			}
+
+			if emit != "" {
+				deltaJSON, _ := json.Marshal(map[string]any{
+					"type":  "content_block_delta",
+					"index": idx,
+					"delta": map[string]any{
+						"type":         "input_json_delta",
+						"partial_json": emit,
+					},
+				})
+				events = append(events, StreamEvent{Event: "content_block_delta", Data: string(deltaJSON)})
+			}
 		}
 	}
 
 	// finish_reason: 关闭所有 block；message_delta + message_stop 视 usage 是否已到，立即发或推迟
 	if choice.FinishReason != nil && *choice.FinishReason != "" {
-		// stop_reason 映射
-		stopReason := "end_turn"
+		// stop_reason 映射。content_filter 等未列出的值刻意原样透传而不是压成 end_turn ——
+		// 把内容审查拦截伪装成正常结束，下游无从分辨。同文件的 convertOpenAIToChatResponse /
+		// parseOpenAIResponseToAnthropic 一直是原样透传，这里与它们、与 TS 侧对齐。
+		var stopReason string
 		switch *choice.FinishReason {
 		case "tool_calls":
 			stopReason = "tool_use"
 		case "length":
 			stopReason = "max_tokens"
+		case "stop":
+			stopReason = "end_turn"
+		default:
+			stopReason = *choice.FinishReason
 		}
 
 		// [W-QUAD-CHAIN-20260914] 只认第一个 finish_reason：收尾已发出或已推迟时，后到的 finish_reason

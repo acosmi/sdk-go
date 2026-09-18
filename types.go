@@ -1,6 +1,7 @@
 package acosmi
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -587,6 +588,51 @@ type OpenAIFunctionCall struct {
 	Arguments string `json:"arguments"`
 }
 
+// UnmarshalJSON 解码 function call。`arguments` 接受两种上游形态：
+//
+//	"arguments": "{\"city\":\"SF\"}"   —— OpenAI 规范形态，JSON 字符串
+//	"arguments": {"city":"SF"}          —— 部分兼容实现直接给 JSON 值（对象 / 数组 / 数字 / 布尔）
+//
+// 后者按 TS 侧 adapters/openai.ts 的 `typeof fn.arguments === 'string' ? … : JSON.stringify(…)`
+// 落成 JSON 串，而不是让整帧解码失败 —— 整帧失败在流式路径上等于整条流终止，工具参数一字节不落。
+//
+// 缺席与 `null` 都落成空串：TS 侧对 undefined、null、空串三者一律跳过，不发 input_json_delta。
+// 空串在 Go 侧是同一个可观测形态。
+//
+// 非字符串形态走 json.Compact 而不是「解成 any 再 Marshal」：后者会把对象键重排、把整数变成
+// float64 的打印形态，且遇到 1e400 这类超出 float64 范围的字面量会直接失败 —— 那正是本次要消除的
+// 「整帧失败」类故障。Compact 只去空白，字节保真。
+func (f *OpenAIFunctionCall) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	f.Name = raw.Name
+	f.Arguments = ""
+
+	trimmed := bytes.TrimSpace(raw.Arguments)
+	switch {
+	case len(trimmed) == 0 || string(trimmed) == "null":
+		// 缺席 / null：留空串，调用方据此跳过
+	case trimmed[0] == '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		f.Arguments = s
+	default:
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, trimmed); err != nil {
+			return err
+		}
+		f.Arguments = buf.String()
+	}
+	return nil
+}
+
 // OpenAIUsage — OpenAI token 用量
 type OpenAIUsage struct {
 	PromptTokens     int `json:"prompt_tokens"`
@@ -623,6 +669,40 @@ type OpenAIStreamToolCall struct {
 	ID       string             `json:"id,omitempty"`
 	Type     string             `json:"type,omitempty"`
 	Function OpenAIFunctionCall `json:"function"`
+
+	// indexPresent 记录上游这一帧到底给没给 index。
+	//
+	// 为什么需要：OpenAI 流式规范里 index 必填，但兼容实现常有省略，而 Go 的 int 零值 0 与「缺席」
+	// 同形 —— 两个都省略 index 的 tool_call 会共用键 0，于是只开一个块、两段参数拼进同一条
+	// partial_json，产出 `{"x":1}{"y":2}` 这种必然非法的 JSON，第二个调用的 id / name 连同参数一起丢。
+	//
+	// 为什么是不可见字段而不是把 Index 改成 *int：本 module 路径没有 /vN 后缀且已发到 v1.1.0，
+	// Go 的模块语义下 v1 之后改公开字段签名必须同时改模块路径，代价远大于这里要解决的问题。
+	// 不可见字段对外部消费者读 tc.Index 毫无影响；归并键由 openAIStreamConverter.resolveToolKey 取用。
+	indexPresent bool
+}
+
+// UnmarshalJSON 解码 tool_call 增量，额外记下 index 到底在不在帧上。
+//
+// 内嵌 plain 去掉方法集以防递归；外层再声明一个同 json 名的 *int 字段，encoding/json 择浅不择深，
+// 于是 index 由外层这枚指针接收、其余字段照常落进 plain。
+func (t *OpenAIStreamToolCall) UnmarshalJSON(data []byte) error {
+	type plain OpenAIStreamToolCall
+	var probe struct {
+		plain
+		Index *int `json:"index"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return err
+	}
+	*t = OpenAIStreamToolCall(probe.plain)
+	t.indexPresent = probe.Index != nil
+	if probe.Index != nil {
+		t.Index = *probe.Index
+	} else {
+		t.Index = 0
+	}
+	return nil
 }
 
 // ChatResponse 同步聊天响应 (Anthropic format, v0.4.1)
