@@ -1039,6 +1039,26 @@ for _, b := range sum.FreeBuckets {
 | `PaidBuckets[]` | COMMERCIAL 桶详情 (含过期) | ❌ 含全部 |
 | `NextFreeExpiresAt` | GENERIC alive 桶最早到期 (永久桶不参与) | ✅ |
 | `NextPaidExpiresAt` | COMMERCIAL alive 桶最早到期 | ✅ |
+| `SubscriptionPool` | 订阅额度池 = **付费池 P** (alive COMMERCIAL 桶合计, 微 Credit); nil = 老网关或无 alive 付费桶 | ✅ |
+| `WindowLimits[]` | 5 小时 / 7 天滚动窗口限额用量; nil = 网关未启用窗口限额 | — |
+| `FreePool` | **精选免费池 F** (订阅双池, 追加式): `Quota`/`Used`/`Remaining` (微 Credit) + 可选 `ExpiresAt` + `Unit` + `EligibleModels`; **nil = 老合同没有 F 或老网关不认识 F, 不可当 0 读** | — |
+| `CreditUnit` | 本响应 Credit 数值的计量口径: `CreditUnitOfficialCNY` (新合同, 1 Credit = ¥0.000001 官方价) / `CreditUnitCostCNY` (老合同); 空串 = 老网关没下发, 不可默认成任一取值 | — |
+
+> **「免费」有两层含义, 不可混用**: `FreeTotalEtu` / `FreeBuckets` 是 GENERIC 赠送桶 (与订阅合同无关);
+> 订阅合同自带的精选免费池是 `FreePool`。两者不可相加。`SubscriptionPool` 语义在双池之后不变, 恒为付费池 P。
+
+**精选免费池 (订阅双池, 追加式)**: 第二条进度条只在 `sum.FreePool != nil` 时画; 模型选择器的「精选」角标只在
+`m.FreePoolEligible != nil && *m.FreePoolEligible` 时画 (`ManagedModel.FreePoolEligible` 是 `*bool` 三态,
+nil = 老网关没下发)。`ManagedModel` 上既有的 `freeTier` 语义不变但不再是展示分区依据。
+
+```go
+if fp := sum.FreePool; fp != nil {
+    fmt.Printf("精选模型额度: %d/%d μCr, 适用 %v\n", fp.Used, fp.Quota, fp.EligibleModels)
+}
+```
+
+契约 fixture: `testdata/quota-summary.{two-pool,legacy}.json`、`testdata/managed-models.{two-pool,legacy}.json`
+(与 TS / Rust SDK 同字节副本; 测试见 `quota_summary_test.go`)。
 
 **与 BucketInfo (per-model) 的区别**:
 
@@ -2185,6 +2205,21 @@ make install    # → $GOPATH/bin
 ---
 
 ## 12. 版本记录
+
+### 订阅双池展示契约 (2026-10-17, additive minor — tag 号由 admin 在镜像仓按最新 tag 的下一个 minor 确定)
+
+> Go SDK 没有版本常量 / CHANGELOG 文件, 版本即 git tag (由 `mirror-subtrees.yml` 同步内容后在独立仓打); 本节只记变更, 不自行编造 tag 号。
+
+**性质**: 纯新增, 公开类型 / 方法签名零移除、零改名, 老调用方一字不改仍然成立 (方案 D-14)。
+
+**新增类型 / 字段** (全部可选, 缺席一律不可当 0 读):
+- `QuotaSummary.FreePool *QuotaSummaryFreePool` —— 付费合同自带的精选免费池 F (`Quota`/`Used`/`Remaining` 微 Credit、可选 `ExpiresAt`、`Unit`、`EligibleModels`)。nil = 老合同没有 F 或老网关不认识 F。`SubscriptionPool` 语义不变 = 付费池 P。
+- `QuotaSummary.CreditUnit string` + 常量 `CreditUnitOfficialCNY` / `CreditUnitCostCNY` / `QuotaUnitMicroCredit` —— Credit 数值的计量口径; 空串 = 老网关没下发。
+- `ManagedModel.FreePoolEligible *bool` —— 该模型是否先扣 F (「精选」角标)。nil = 老网关没下发。
+- 补齐此前网关早已下发、SDK 类型却缺的字段: `QuotaSummary.SubscriptionPool` (含加油包三件套)、`WindowLimits` / `WindowLimitStatus`、`WindowFiveHourContinueEnabled` —— 契约 fixture 是网关完整响应体, 不补这些字段就无法做不丢键的 round-trip。
+- 契约 fixture: `testdata/quota-summary.{two-pool,legacy}.json`、`testdata/managed-models.{two-pool,legacy}.json` (与 TS / Rust SDK 同字节副本)。
+
+**语义澄清 (不是改动)**: `FreeTotalEtu` / `FreeBuckets` 是 GENERIC 赠送桶, 不是 `FreePool`, 两者不可相加。
 
 ### v1.1.0 (2026-05-29) — 托管模型图片/视频生成 (additive minor)
 

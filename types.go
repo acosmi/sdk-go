@@ -90,6 +90,19 @@ type ManagedModel struct {
 	// CrabCode 等下游可凭此字段渲染"剩余 Token / 已过期" 等模型卡片元素;
 	// 不读此字段也不影响 SDK 任何路径 — 它纯粹是 UI 增强信息。
 	BucketInfo *BucketInfo `json:"bucketInfo,omitempty"`
+
+	// FreePoolEligible [订阅双池 P5 / D-14] 该模型此刻是否有资格先扣精选免费池 F
+	// (池类 FREE, 或仍在限免期内的 PROMO_FREE); 与 QuotaSummaryFreePool.EligibleModels 同源.
+	// 用于模型选择器的「精选」角标.
+	//
+	// 指针三态, 缺席不是 false:
+	//   - nil     → 网关没下发 (老网关, 还没有双池), 展示端一个角标都不画;
+	//   - &true   → 有资格先扣 F;
+	//   - &false  → 网关明确说没有 (走付费池 P).
+	//
+	// 展示端只在 FreePoolEligible != nil && *FreePoolEligible 时画角标. 限免到期会让同一模型
+	// 随时间从 true 翻成 false, 不要缓存跨过限免截止日.
+	FreePoolEligible *bool `json:"freePoolEligible,omitempty"`
 }
 
 // BucketInfo 用户在某 modelId 上的桶余额聚合视图 (V30 entitlement-listing).
@@ -191,6 +204,12 @@ func (b *BucketInfo) IsCommercial() bool {
 //     "免费 X 天后到期" + "付费 Y 天后到期".
 //
 // V30 entitlement-listing 不影响此端点 — 此端点不走过滤 (用户必须看自己钱包全量).
+//
+// 「免费」一词有两层含义, 不可混用: FreeTotalEtu / FreeBuckets 是 GENERIC (注册赠送 / 邀请奖励 /
+// 试用) 桶, 与订阅合同无关; 订阅合同自带的精选免费池是 FreePool (订阅双池 P5 / D-14), 两者不可相加.
+//
+// 追加式字段 (全部可选, 老网关缺席; 缺席一律不可当 0 读): SubscriptionPool / WindowLimits /
+// WindowFiveHourContinueEnabled / FreePool / CreditUnit.
 type QuotaSummary struct {
 	// FreeTotalEtu GENERIC (免费/赠送) alive 桶 tokenRemaining 求和.
 	FreeTotalEtu int64 `json:"freeTotalEtu"`
@@ -209,6 +228,88 @@ type QuotaSummary struct {
 
 	// NextPaidExpiresAt COMMERCIAL alive 桶中最早到期; 同上.
 	NextPaidExpiresAt *time.Time `json:"nextPaidExpiresAt,omitempty"`
+
+	// SubscriptionPool 订阅额度池 = 付费池 P (alive COMMERCIAL 桶合计), 单位 QuotaUnitMicroCredit.
+	// nil ⇒ 老网关, 或当前没有 alive 付费桶 — 两种都不可当 0 处理. 订阅双池之后语义不变.
+	SubscriptionPool *QuotaSummarySubscriptionPool `json:"subscriptionPool,omitempty"`
+
+	// WindowLimits 滚动窗口限额用量 (5 小时 / 7 天). 网关未启用窗口限额时整个字段缺席 (nil).
+	WindowLimits []WindowLimitStatus `json:"windowLimits,omitempty"`
+
+	// WindowFiveHourContinueEnabled 用户 5h「继续」开关现值 (true=软限额/默认; false=严格模式).
+	// 仅网关启用窗口限额时下发, 否则 nil.
+	WindowFiveHourContinueEnabled *bool `json:"windowFiveHourContinueEnabled,omitempty"`
+
+	// FreePool [订阅双池 P5 / D-14] 精选免费池 F: 付费合同随每个订阅周期自带的那一半额度, 只能被
+	// QuotaSummaryFreePool.EligibleModels 里的模型先扣, 用完后同一请求自动溢出扣付费池 P (SubscriptionPool).
+	//
+	// nil ⇒ 老合同 (没有 F) 或老网关 (不认识 F) — 两种都不可当 0 读: 把 nil 画成「精选额度 0 / 已用满」,
+	// 是在向老合同用户断言一件不存在的事. 展示端只在 FreePool != nil 时画第二条进度条.
+	FreePool *QuotaSummaryFreePool `json:"freePool,omitempty"`
+
+	// CreditUnit [订阅双池 P5 / D-14] 本响应所有 Credit 数值的计量口径, 让客户端把 Credits 换算成 ¥ 时
+	// 能标注口径: CreditUnitOfficialCNY (新合同, 1 Credit = ¥0.000001 官方价) 或 CreditUnitCostCNY
+	// (老合同, 成本口径). 空串 = 老网关没下发, 不能当任一取值读 — 尤其不能默认成官方价去乘 ¥ 单价.
+	// 网关将来新增口径时旧版 SDK 会原样透出未知字符串, 消费端对未知值应按「不换算」处理.
+	CreditUnit string `json:"creditUnit,omitempty"`
+}
+
+// 额度单位 / 计量口径字面量 (订阅双池 P5 / D-14).
+const (
+	// QuotaUnitMicroCredit 付费池 / 精选免费池 quota/used/remaining 的单位: 微 Credit (÷1000 = Credits).
+	QuotaUnitMicroCredit = "MICRO_CREDIT"
+
+	// CreditUnitOfficialCNY 新合同: 1 Credit = ¥0.000001 官方价 (¥1 = 10⁹ 微 Credit).
+	CreditUnitOfficialCNY = "OFFICIAL_CNY"
+	// CreditUnitCostCNY 老合同: 成本口径.
+	CreditUnitCostCNY = "COST_CNY"
+)
+
+// QuotaSummarySubscriptionPool 订阅额度池 — 本账户 alive 的 COMMERCIAL (付费) 桶合计 = 付费池 P.
+//
+// Quota/Used/Remaining 单位为 Unit (MICRO_CREDIT, ÷1000 = Credits). ExpiresAt 缺席 = 全是永久桶.
+// 合计额度为 0 的池网关不下发 (客户端按 used/quota 画百分比, 0 配额会被画成「已用满」).
+//
+// Booster* 三件套 (加油包份额) 是追加式可选: 缺席 = 没有加油包, 或扣费通老到不下发 sourceType —
+// 两种都不可当 0 读; 展示端的合同是「三个字段齐全才渲染副行」.
+type QuotaSummarySubscriptionPool struct {
+	Quota     int64      `json:"quota"`
+	Used      int64      `json:"used"`
+	Remaining int64      `json:"remaining"`
+	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
+	Unit      string     `json:"unit"`
+
+	BoosterRemaining     *int64     `json:"boosterRemaining,omitempty"`
+	BoosterCount         *int       `json:"boosterCount,omitempty"`
+	BoosterNextExpiresAt *time.Time `json:"boosterNextExpiresAt,omitempty"`
+}
+
+// QuotaSummaryFreePool 精选免费池 F (订阅双池 P5 / D-14) — 与 QuotaSummarySubscriptionPool 同单位.
+//
+// 付费合同有 F 池时下发, 老合同没有 F 时 QuotaSummary.FreePool 整体为 nil. ExpiresAt 可缺席
+// (口径同 SubscriptionPool.ExpiresAt). EligibleModels = 池类 FREE ∪ 仍在限免期的 PROMO_FREE 的
+// model id, **可以是空切片** — [] 是网关明确说「此刻没有任何模型有资格」, 与整个 FreePool 缺席不同.
+type QuotaSummaryFreePool struct {
+	Quota          int64      `json:"quota"`
+	Used           int64      `json:"used"`
+	Remaining      int64      `json:"remaining"`
+	ExpiresAt      *time.Time `json:"expiresAt,omitempty"`
+	Unit           string     `json:"unit"` // 恒为 QuotaUnitMicroCredit
+	EligibleModels []string   `json:"eligibleModels"`
+}
+
+// WindowLimitStatus 单窗口限额用量 — QuotaSummary.WindowLimits 元素 (与 hold 阶段窗口闸同源).
+type WindowLimitStatus struct {
+	Kind         string  `json:"kind"` // FIVE_HOUR | WEEKLY
+	LimitCredits int64   `json:"limitCredits"`
+	UsedCredits  int64   `json:"usedCredits"`
+	ResetAt      *string `json:"resetAt,omitempty"` // ISO-8601 UTC; 窗口内无用量时缺席
+	// Overridable 该窗此刻可否被用户「继续」开关豁免 (5h 软限额时 true; 周窗恒 false).
+	Overridable bool `json:"overridable"`
+	// FiveHourSoftContinuing 该窗已用满但用户的「继续」开关正在放行 (服务端合成位, 新网关恒下发).
+	FiveHourSoftContinuing bool `json:"fiveHourSoftContinuing"`
+	// InflightHeldCredits 窗口内在途预占 (微 Credit); nil = 不知道 (老扣费通/取数失败), 0 是事实.
+	InflightHeldCredits *int64 `json:"inflightHeldCredits,omitempty"`
 }
 
 // BucketRow 单桶视图 — QuotaSummary.FreeBuckets/PaidBuckets 元素.
